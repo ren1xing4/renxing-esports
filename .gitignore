@@ -1,3 +1,4 @@
 .workbuddy/
 .qa-*
 node_modules/
+.wbapp_*.genie
