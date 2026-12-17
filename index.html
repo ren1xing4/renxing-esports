@@ -101,6 +101,7 @@
     cursor:pointer;
     touch-action:manipulation;
     -webkit-tap-highlight-color:transparent;
+    -webkit-touch-callout:none;
     backdrop-filter:blur(6px);
     -webkit-backdrop-filter:blur(6px);
     transition:transform .28s cubic-bezier(.2,.8,.2,1), box-shadow .35s ease, opacity .55s ease, filter .4s ease;
@@ -134,6 +135,65 @@
   }
   .summon:active{ transform:translateY(0) scale(.965); }
   .summon:focus-visible{ box-shadow:0 0 0 2px rgba(127,231,255,.8), 0 0 40px rgba(70,190,255,.4); }
+  /* 长按蓄力：按钮下沉并聚光，到时间弹出彩蛋图像 */
+  .summon.is-holding{
+    transform:translateY(0) scale(.955);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.2),
+      inset 0 0 30px rgba(255,210,130,.3),
+      0 6px 22px rgba(0,0,0,.5),
+      0 0 44px rgba(255,200,110,.36),
+      0 0 70px rgba(70,190,255,.3);
+  }
+
+  /* 长按彩蛋：图像从按钮上方「蹦」出来 */
+  .hold-pop{
+    position:fixed; left:0; top:0; z-index:6;
+    transform:translate(-50%,-100%);
+    pointer-events:none;
+    opacity:0;
+    transition:opacity .16s ease;
+  }
+  .hold-pop.is-on{ opacity:1; }
+  .hold-pop.is-below{ transform:translate(-50%,0); }
+  .hold-pop-card{
+    --accent:#ffd37a;
+    position:relative;
+    border-radius:18px;
+    overflow:hidden;
+    background:#0a1420;
+    border:2px solid color-mix(in srgb, var(--accent) 78%, transparent);
+    box-shadow:
+      0 0 0 1px rgba(0,0,0,.55),
+      0 22px 54px rgba(0,0,0,.62),
+      0 0 46px rgba(70,190,255,.36);
+    transform-origin:50% 100%;
+    transform:scale(.2) translateY(34%) rotate(-4deg);
+    transition:transform .15s ease-in;
+  }
+  .hold-pop.is-below .hold-pop-card{ transform-origin:50% 0; }
+  .hold-pop.is-on .hold-pop-card{
+    animation:holdPop .68s cubic-bezier(.2,.9,.25,1) both;
+  }
+  @keyframes holdPop{
+    0%{ transform:scale(.16) translateY(46%) rotate(-6deg); }
+    34%{ transform:scale(1.16) translateY(-7%) rotate(3deg); }
+    52%{ transform:scale(.93) translateY(2%) rotate(-1.8deg); }
+    70%{ transform:scale(1.06) translateY(-2%) rotate(1deg); }
+    86%{ transform:scale(.985) translateY(0) rotate(-.4deg); }
+    100%{ transform:scale(1) translateY(0) rotate(0); }
+  }
+  .hold-pop img{
+    display:block;
+    width:auto; height:auto;
+    max-width:min(62vw, 300px);
+    max-height:min(44vh, 330px);
+    user-select:none;
+    -webkit-user-select:none;
+    -webkit-user-drag:none;
+    -webkit-touch-callout:none;
+    pointer-events:none;
+  }
 
   .blessing{
     position:absolute; left:50%; top:53%;
@@ -175,6 +235,11 @@
     .summon{ animation:none; }
     .summon::before,.summon::after{ animation:none; opacity:0; }
     .blessing{ transition-duration:.25s; }
+    .hold-pop.is-on .hold-pop-card{ animation:holdPopReduced .2s ease-out both; }
+  }
+  @keyframes holdPopReduced{
+    from{ transform:scale(.9); }
+    to{ transform:scale(1); }
   }
 </style>
 </head>
@@ -772,6 +837,8 @@
   //   accent    可选，按钮描边主色（默认金色 #ffd37a）
   //   timeline  { charge, rise, blessIn, blessOut, back }  各阶段时刻（秒，从点击起算）
   //   blessing  { title, sub }                             降临后的题字
+  //   hold      { image, alt }                             可选，长按按钮时从按钮上方「蹦」出来的彩蛋图像
+  //                                                        （image 为相对路径；不填则长按无反应）
   //   env(t, now, act)   每帧算氛围值，至少返回 { dim, storm, flash, shake }；
   //                      halo 可选（会顺带提亮浮游灵光）。其余自定义字段随便加，给自己的钩子用。
   //   drawBack(now, e)   天空与压暗之后、主体之前：神光 / 闪电等
@@ -793,6 +860,7 @@
     accent: '#ffd37a',
     timeline: { charge: 1.1, rise: 2.7, blessIn: 2.75, blessOut: 6.35, back: 6.5 },
     blessing: { title: '海神已降临', sub: '潮汐听令 · 胜负由你' },
+    hold: { image: 'assets/hold-seagod.jpg', alt: '海神长按彩蛋' },
 
     env(t, now, act) {
       const TC = this.timeline.charge, TR = this.timeline.rise;
@@ -955,6 +1023,171 @@
   }
 
   // ============================================================
+  // 长按彩蛋：按住按钮，注册表里的 hold.image 从按钮上方蹦出来
+  // ------------------------------------------------------------
+  // 短按照常召唤；按住超过 HOLD_MS 触发彩蛋，松手时不再触发召唤；
+  // 松手后图像短暂停留 HOLD_LINGER 再缩回。鼠标、触摸、空格键均支持。
+  // ============================================================
+  const HOLD_MS = 420;        // 按住多久触发（毫秒）
+  const HOLD_MOVE = 14;       // 按住期间手指/鼠标移动超过该距离则取消（像素）
+  const HOLD_LINGER = 300;    // 松手后图像再停留多久（毫秒）
+
+  let holdState = null;       // { btn, def, pid, x, y, fired, timer }
+  let holdPop = null, holdImg = null;
+  let holdLinger = 0;
+  let suppressClick = false;      // 长按触发或按住拖走后，吞掉紧随其后的 click
+
+  function vibrate(ms) {
+    try { if (navigator.vibrate) navigator.vibrate(ms); } catch (err) { /* 忽略 */ }
+  }
+
+  // 蹦出时的短促「啵」声（正弦上滑）
+  function holdPopSound() {
+    try {
+      const ac = getAudio();
+      if (!ac) return;
+      if (ac.state === 'suspended') ac.resume();
+      const t = ac.currentTime + 0.01;
+      const o = ac.createOscillator(); o.type = 'sine';
+      o.frequency.setValueAtTime(210, t);
+      o.frequency.exponentialRampToValueAtTime(680, t + 0.085);
+      o.frequency.exponentialRampToValueAtTime(400, t + 0.22);
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.16, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 0.28);
+    } catch (err) { /* 音频不可用时静默 */ }
+  }
+
+  function ensureHoldPop() {
+    if (holdPop) return holdPop;
+    holdPop = document.createElement('div');
+    holdPop.className = 'hold-pop';
+    holdPop.setAttribute('aria-hidden', 'true');
+    const card = document.createElement('div');
+    card.className = 'hold-pop-card';
+    holdImg = document.createElement('img');
+    holdImg.alt = '';
+    holdImg.draggable = false;
+    holdImg.decoding = 'async';
+    // 首次加载完尺寸才确定，重新摆一次位置
+    holdImg.addEventListener('load', () => {
+      if (holdState && holdState.fired) placeHoldPop(holdState.btn);
+    });
+    card.appendChild(holdImg);
+    holdPop.appendChild(card);
+    document.body.appendChild(holdPop);
+    return holdPop;
+  }
+
+  // 把图像摆在按钮上方（水平居中并夹在视口内；上方放不下时改到按钮下方）
+  function placeHoldPop(btn) {
+    const pop = ensureHoldPop();
+    const r = btn.getBoundingClientRect();
+    const gap = 14;
+    const w = pop.offsetWidth, h = pop.offsetHeight;
+    const x = clamp(r.left + r.width / 2, w / 2 + 8, window.innerWidth - w / 2 - 8);
+    let y = r.top - gap, below = false;
+    if (h && y - h < 8) { below = true; y = r.bottom + gap; }
+    pop.classList.toggle('is-below', below);
+    pop.style.left = x + 'px';
+    pop.style.top = y + 'px';
+  }
+
+  function showHoldPop(btn, def) {
+    const pop = ensureHoldPop();
+    const hold = def.hold || {};
+    if (holdImg.getAttribute('src') !== hold.image) holdImg.src = hold.image;
+    holdImg.alt = hold.alt || '';
+    pop.style.setProperty('--accent', def.accent || '#ffd37a');
+    clearTimeout(holdLinger);
+    pop.classList.remove('is-on');
+    placeHoldPop(btn);
+    void pop.offsetWidth;               // 强制重排，保证每次都能重放蹦出动画
+    pop.classList.add('is-on');
+    pop.setAttribute('aria-hidden', 'false');
+  }
+
+  function hideHoldPop(immediate) {
+    if (!holdPop) return;
+    clearTimeout(holdLinger);
+    const off = () => {
+      holdPop.classList.remove('is-on');
+      holdPop.setAttribute('aria-hidden', 'true');
+    };
+    if (immediate) off();
+    else holdLinger = setTimeout(off, HOLD_LINGER);
+  }
+
+  function startHold(b, def, e) {
+    if (holdState || busy) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.isPrimary === false) return;
+    suppressClick = false;
+    // 在用户手势里预热音频，计时结束时才能出声
+    try { const ac = getAudio(); if (ac && ac.state === 'suspended') ac.resume(); } catch (err) { /* 忽略 */ }
+    const st = { btn: b, def, pid: e.pointerId, x: e.clientX, y: e.clientY, fired: false, timer: 0 };
+    holdState = st;
+    b.classList.add('is-holding');
+    if (e.pointerId !== 'key') { try { b.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ } }
+    st.timer = setTimeout(() => {
+      if (holdState !== st) return;
+      st.fired = true;
+      showHoldPop(b, def);
+      holdPopSound();
+      vibrate(18);
+    }, HOLD_MS);
+  }
+
+  // linger=true：松手，图像停留片刻再收回；false：移动/取消，立刻收回
+  function endHold(linger) {
+    const st = holdState;
+    if (!st) return;
+    holdState = null;
+    clearTimeout(st.timer);
+    st.btn.classList.remove('is-holding');
+    // 长按已触发，或按住后拖走取消：吞掉随之而来的 click，避免松手时误召唤。
+    // 该标记会一直保持到本次 click 被消费（或下一次指针按下时重置），
+    // 因为松手可能发生在拖走之后的任意时刻。
+    if (st.fired || !linger) suppressClick = true;
+    if (st.fired) hideHoldPop(!linger);
+  }
+
+  function bindHold(b, def) {
+    if (!def.hold || !def.hold.image) return;
+    b.addEventListener('pointerdown', e => startHold(b, def, e));
+    b.addEventListener('pointermove', e => {
+      const st = holdState;
+      if (!st || st.pid !== e.pointerId) return;
+      if (Math.hypot(e.clientX - st.x, e.clientY - st.y) > HOLD_MOVE) endHold(false);
+    });
+    const up = e => {
+      const st = holdState;
+      if (st && st.pid === e.pointerId) endHold(true);
+    };
+    b.addEventListener('pointerup', up);
+    b.addEventListener('pointercancel', up);
+    b.addEventListener('contextmenu', e => e.preventDefault());
+    // 键盘：按住空格同样触发（Enter 保持默认的即时召唤）
+    b.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { suppressClick = false; return; }
+      if (e.key !== ' ' || e.repeat) return;
+      startHold(b, def, { pointerId: 'key', pointerType: 'key', button: 0, clientX: 0, clientY: 0 });
+    });
+    b.addEventListener('keyup', e => {
+      if (e.key !== ' ') return;
+      const st = holdState;
+      if (st && st.pid === 'key' && st.btn === b) endHold(true);
+    });
+    b.addEventListener('blur', () => {
+      const st = holdState;
+      if (st && st.btn === b) endHold(false);
+    });
+  }
+
+  // ============================================================
   // 按钮坞：按注册表生成按钮
   // ============================================================
   function buildButtons() {
@@ -970,9 +1203,14 @@
       b.textContent = def.label;
       b.style.setProperty('--i', idx++);
       if (def.accent) b.style.setProperty('--accent', def.accent);
-      b.addEventListener('click', () => summon(def));
+      b.addEventListener('click', () => {
+        if (suppressClick) { suppressClick = false; return; }
+        summon(def);
+      });
+      bindHold(b, def);
       dock.appendChild(b);
       buttons.set(def.id, b);
+      if (def.hold && def.hold.image) { const im = new Image(); im.src = def.hold.image; }   // 预载彩蛋图
     }
   }
 
@@ -1073,7 +1311,10 @@
   // 启动
   // ============================================================
   buildButtons();
-  window.addEventListener('resize', resize);
+  window.addEventListener('resize', () => {
+    resize();
+    if (holdPop && holdPop.classList.contains('is-on') && holdState && holdState.fired) placeHoldPop(holdState.btn);
+  });
   resize();
   lastNow = performance.now() / 1000;
   requestAnimationFrame(frame);
